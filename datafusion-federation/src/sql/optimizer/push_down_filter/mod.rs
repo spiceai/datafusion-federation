@@ -64,17 +64,21 @@ impl OptimizerRule for PushDownFilterFederation {
 fn should_run_rule_for_node(node: &LogicalPlan, filter_sql_operators: bool) -> Result<bool> {
     if let LogicalPlan::Filter(x) = node {
         // The inner rule can merge filters and recurse past this wrapper.
-        // Keep every DISTINCT ON boundary intact before delegating to it.
-        let mut distinct_on = false;
+        // Keep every DISTINCT ON boundary intact before delegating to it. It also
+        // moves a subquery that reads the right side of an ASOF JOIN to the left side.
+        let mut boundary = false;
         x.input.apply_with_subqueries(|input| {
-            distinct_on |= matches!(input, LogicalPlan::Distinct(Distinct::On(_)));
-            Ok(if distinct_on {
+            boundary |= matches!(
+                input,
+                LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::AsOfJoin(_)
+            );
+            Ok(if boundary {
                 TreeNodeRecursion::Stop
             } else {
                 TreeNodeRecursion::Continue
             })
         })?;
-        if distinct_on {
+        if boundary {
             return Ok(false);
         }
         if !filter_sql_operators {

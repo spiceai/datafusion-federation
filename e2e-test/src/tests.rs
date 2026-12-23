@@ -9,8 +9,13 @@ use crate::{plan_text, run, sqlite_ctx, QUERY, TABLE};
 use datafusion::{
     arrow::util::display::{ArrayFormatter, FormatOptions},
     error::Result,
-    execution::context::SessionContext,
+    execution::{context::SessionContext, session_state::SessionStateBuilder},
+    optimizer::analyzer::{
+        resolve_grouping_function::ResolveGroupingFunction, type_coercion::TypeCoercion,
+    },
 };
+use datafusion_federation::sql::federation_analyzer_rule;
+use std::sync::Arc;
 
 /// Every operator of the remote sub-plan, innermost first. A federated `EXPLAIN`
 /// must show all of these, not just an opaque `Federated` leaf.
@@ -452,10 +457,24 @@ async fn duckdb_distinct_on_anonymous_subquery_filter_stays_local() -> Result<()
     Ok(())
 }
 
-/// Runs `sql` against SQLite and compares the rows, one `|`-separated line per row
-/// with `NULL` spelled out, in the order the query returns them.
+/// Runs `sql` against SQLite under the default federation rule and the one for SQL
+/// engines, which rewrite the plan differently before it is federated.
 async fn assert_sqlite_rows(sql: &str, expected: &[&str]) -> Result<()> {
-    let ctx = sqlite_ctx().await?;
+    assert_rows(sqlite_ctx().await?, sql, expected).await?;
+
+    let state = SessionStateBuilder::from(sqlite_ctx().await?.state())
+        .with_analyzer_rules(vec![
+            Arc::new(federation_analyzer_rule()),
+            Arc::new(ResolveGroupingFunction::new()),
+            Arc::new(TypeCoercion::new()),
+        ])
+        .build();
+    assert_rows(SessionContext::new_with_state(state), sql, expected).await
+}
+
+/// Compares the rows of `sql`, one `|`-separated line per row with `NULL` spelled
+/// out, in the order the query returns them.
+async fn assert_rows(ctx: SessionContext, sql: &str, expected: &[&str]) -> Result<()> {
     // The generic dialect does not parse `AS MATERIALIZED`.
     ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
         .await?;
@@ -516,6 +535,67 @@ async fn sqlite_table_function_over_a_relation_runs_locally() -> Result<()> {
         "SELECT m.name, g.value FROM measurements m \
          CROSS JOIN LATERAL generate_series(2, m.id) AS g ORDER BY m.id, g.value",
         &["beta|2", "gamma|2", "gamma|3"],
+    )
+    .await
+}
+
+/// Filter pushdown turns `WHERE FALSE` into a relation with no rows, which the
+/// unparser writes as a `SELECT` with no `FROM`: one row instead of none.
+#[tokio::test]
+async fn sqlite_where_false_returns_no_rows() -> Result<()> {
+    assert_sqlite_rows(
+        "SELECT id FROM measurements \
+         UNION ALL SELECT 99 AS id FROM measurements WHERE FALSE ORDER BY id",
+        &["1", "2", "3"],
+    )
+    .await?;
+    assert_sqlite_rows(
+        "SELECT id FROM measurements \
+         WHERE EXISTS (SELECT 1 FROM measurements b WHERE FALSE)",
+        &[],
+    )
+    .await?;
+    assert_sqlite_rows(
+        "SELECT id FROM measurements \
+         WHERE id NOT IN (SELECT id FROM measurements WHERE FALSE) ORDER BY id",
+        &["1", "2", "3"],
+    )
+    .await?;
+    assert_sqlite_rows(
+        "SELECT a.id, b.id FROM measurements a \
+         LEFT JOIN (SELECT id FROM measurements WHERE FALSE) b ON a.id = b.id ORDER BY a.id",
+        &["1|NULL", "2|NULL", "3|NULL"],
+    )
+    .await
+}
+
+/// A subquery the provider refuses reads the same provider as the query around it,
+/// so its scans have to be federated when the whole query is not.
+#[tokio::test]
+async fn sqlite_refused_scalar_subquery_still_federates_its_scans() -> Result<()> {
+    assert_sqlite_rows(
+        "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM measurements) \
+         SELECT max(c.id) FROM c JOIN c d ON c.id = d.id) AS top FROM measurements ORDER BY id",
+        &["1|3", "2|3", "3|3"],
+    )
+    .await?;
+    assert_sqlite_rows(
+        "SELECT id, (SELECT max(b.id) FROM measurements a \
+         ASOF JOIN measurements b MATCH_CONDITION (a.id > b.id)) AS previous \
+         FROM measurements ORDER BY id",
+        &["1|2", "2|2", "3|2"],
+    )
+    .await
+}
+
+/// The subquery reads the right side of the join, so it cannot filter the left side.
+#[tokio::test]
+async fn sqlite_exists_over_the_right_side_of_an_asof_join() -> Result<()> {
+    assert_sqlite_rows(
+        "SELECT a.id FROM measurements a \
+         ASOF JOIN measurements b MATCH_CONDITION (a.id > b.id) \
+         WHERE EXISTS (SELECT 1 FROM measurements c WHERE c.id = b.id) ORDER BY a.id",
+        &["2", "3"],
     )
     .await
 }

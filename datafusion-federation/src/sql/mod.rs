@@ -148,12 +148,15 @@ impl SQLFederationProvider {
 
 /// Whether `plan` holds a node that has to run in `DataFusion`: the unparser refuses a
 /// `MATERIALIZED` CTE and a table function applied to a relation, and writes an
-/// `ASOF JOIN` in a syntax most SQL engines do not read.
+/// `ASOF JOIN` in a syntax most SQL engines do not read. It writes a relation with no
+/// rows, which filter pushdown makes of `WHERE FALSE`, as a `SELECT` with no `FROM`,
+/// which returns one row.
 fn runs_only_in_datafusion(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
     plan.apply_with_subqueries(|node| {
         found = match node {
             LogicalPlan::AsOfJoin(_) | LogicalPlan::MaterializedCte(_) => true,
+            LogicalPlan::EmptyRelation(relation) => !relation.produce_one_row,
             // By name, because only the DataFusion fork has the node's type.
             LogicalPlan::Extension(extension) => extension.node.name() == "TableFunctionApply",
             _ => false,
@@ -3195,10 +3198,21 @@ mod tests {
             self.0
         }
 
-        /// Runs no plan sorted by `c`, a column it would order differently.
+        /// Runs no plan sorted by `c`, a column it would order differently, and no
+        /// limit of 7.
         fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
-            !matches!(plan, LogicalPlan::Sort(sort)
-                if sort.expr.iter().any(|key| key.expr.column_refs().iter().any(|column| column.name == "c")))
+            match plan {
+                LogicalPlan::Sort(sort) => !sort.expr.iter().any(|key| {
+                    key.expr
+                        .column_refs()
+                        .iter()
+                        .any(|column| column.name == "c")
+                }),
+                LogicalPlan::Limit(limit) => {
+                    !matches!(limit.get_fetch_type(), Ok(FetchType::Literal(Some(7))))
+                }
+                _ => true,
+            }
         }
 
         fn execute(
@@ -3712,10 +3726,9 @@ mod tests {
         );
     }
 
-    /// An outer limit the scan declines stays above it. The scan holds a filter, so
-    /// it keeps its `LIMIT 10` and declines the tighter one; had it reported a fetch
-    /// of 10, `LimitPushdown` would have taken the outer limit as satisfied and
-    /// dropped it.
+    /// An outer limit the scan declines stays above it. The executor refuses the
+    /// tighter limit, so the scan keeps its `LIMIT 10`; had it reported a fetch of 10,
+    /// `LimitPushdown` would have taken the outer limit as satisfied and dropped it.
     #[test]
     fn a_declined_outer_limit_stays_above_the_scan() -> Result<()> {
         use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
@@ -3723,22 +3736,16 @@ mod tests {
         use datafusion::physical_plan::limit::GlobalLimitExec;
 
         let limited = scan_vp(false).with_fetch(Some(10)).expect("taken");
-        let mut limited = limited
-            .downcast_ref::<VirtualExecutionPlan>()
-            .expect("a VirtualExecutionPlan")
-            .clone();
-        limited.filters = vec![datafusion::physical_expr::expressions::lit(true)];
-        let limited: Arc<dyn ExecutionPlan> = Arc::new(limited);
         assert_eq!(sql_of(&limited), "SELECT * FROM t LIMIT 10");
-        assert!(limited.with_fetch(Some(3)).is_none(), "the control");
+        assert!(limited.with_fetch(Some(7)).is_none(), "the control");
 
-        let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(limited, 0, Some(3)));
+        let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(limited, 0, Some(7)));
         let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;
         let rendered = datafusion::physical_plan::displayable(optimized.as_ref())
             .indent(true)
             .to_string();
         assert!(
-            rendered.starts_with("GlobalLimitExec: skip=0, fetch=3"),
+            rendered.starts_with("GlobalLimitExec: skip=0, fetch=7"),
             "the outer limit must stay:\n{rendered}"
         );
         Ok(())

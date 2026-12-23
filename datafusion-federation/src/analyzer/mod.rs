@@ -437,7 +437,7 @@ impl FederationAnalyzerRule {
 
         // Federate Exprs when Exprs provider is ambiguous or Exprs provider differs from the sole_provider of current plan
         // When Exprs provider is the same as sole_provider and non-ambiguous, the larger sub-plan is higher up
-        let optimize_expressions = exprs_result.is_some()
+        let mut optimize_expressions = exprs_result.is_some()
             && (!(sole_provider == exprs_result) || exprs_result.is_ambiguous());
 
         // If all sources are federated to the same provider
@@ -476,7 +476,9 @@ impl FederationAnalyzerRule {
                 }
                 (_, None | Some(FederationAnalyzerForLogicalPlan::Unable)) => {
                     // Provider CAN'T federate this specific plan shape
-                    // Fall through to try federating children instead
+                    // Fall through to try federating children instead. No larger
+                    // sub-plan will carry the subqueries in this node's expressions.
+                    optimize_expressions = exprs_result.is_some();
                 }
             }
         }
