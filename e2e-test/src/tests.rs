@@ -5,8 +5,12 @@
 
 #[cfg(feature = "duckdb")]
 use crate::duckdb_ctx;
-use crate::{run, sqlite_ctx, QUERY, TABLE};
-use datafusion::{error::Result, execution::context::SessionContext};
+use crate::{plan_text, run, sqlite_ctx, QUERY, TABLE};
+use datafusion::{
+    arrow::util::display::{ArrayFormatter, FormatOptions},
+    error::Result,
+    execution::context::SessionContext,
+};
 
 /// Every operator of the remote sub-plan, innermost first. A federated `EXPLAIN`
 /// must show all of these, not just an opaque `Federated` leaf.
@@ -446,4 +450,72 @@ async fn duckdb_distinct_on_anonymous_subquery_filter_stays_local() -> Result<()
     }
     assert_eq!(actual, vec![2, 3]);
     Ok(())
+}
+
+/// Runs `sql` against SQLite and compares the rows, one `|`-separated line per row
+/// with `NULL` spelled out, in the order the query returns them.
+async fn assert_sqlite_rows(sql: &str, expected: &[&str]) -> Result<()> {
+    let ctx = sqlite_ctx().await?;
+    // The generic dialect does not parse `AS MATERIALIZED`.
+    ctx.sql("SET datafusion.sql_parser.dialect = 'PostgreSQL'")
+        .await?;
+    let options = FormatOptions::default().with_null("NULL");
+    let mut rows = vec![];
+    for batch in ctx.sql(sql).await?.collect().await? {
+        let columns = batch
+            .columns()
+            .iter()
+            .map(|column| ArrayFormatter::try_new(column.as_ref(), &options))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for row in 0..batch.num_rows() {
+            rows.push(
+                columns
+                    .iter()
+                    .map(|column| column.value(row).to_string())
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            );
+        }
+    }
+    assert_eq!(rows, expected, "{sql}");
+    Ok(())
+}
+
+/// SQLite has no `ASOF JOIN`, so the join runs in DataFusion over two federated
+/// scans: each row takes the row with the greatest `id` below its own.
+#[tokio::test]
+async fn sqlite_asof_join_runs_locally() -> Result<()> {
+    let sql = "SELECT a.name, b.name AS previous FROM measurements a \
+               ASOF JOIN measurements b MATCH_CONDITION (a.id > b.id) ORDER BY a.id";
+    assert_sqlite_rows(sql, &["alpha|NULL", "beta|alpha", "gamma|beta"]).await?;
+
+    let plan = plan_text(&sqlite_ctx().await?, &format!("EXPLAIN {sql}")).await?;
+    assert_eq!(plan.matches("base_sql=").count(), 2, "{plan}");
+    assert!(!plan.contains("MATCH_CONDITION"), "{plan}");
+    Ok(())
+}
+
+/// The unparser refuses a `MATERIALIZED` CTE, so its body federates and the rest,
+/// whose scans of the CTE have no meaning in SQLite, runs in DataFusion.
+#[tokio::test]
+async fn sqlite_materialized_cte_runs_locally() -> Result<()> {
+    assert_sqlite_rows(
+        "WITH big AS MATERIALIZED (SELECT id, name, value FROM measurements WHERE id > 1) \
+         SELECT x.name, y.value FROM big x JOIN big y ON x.id = y.id \
+         JOIN measurements m ON m.id = x.id ORDER BY m.id",
+        &["beta|2.5", "gamma|3.5"],
+    )
+    .await
+}
+
+/// A table function over each row of a relation has no SQL form in the unparser, so
+/// the relation federates and the function runs in DataFusion.
+#[tokio::test]
+async fn sqlite_table_function_over_a_relation_runs_locally() -> Result<()> {
+    assert_sqlite_rows(
+        "SELECT m.name, g.value FROM measurements m \
+         CROSS JOIN LATERAL generate_series(2, m.id) AS g ORDER BY m.id, g.value",
+        &["beta|2", "gamma|2", "gamma|3"],
+    )
+    .await
 }

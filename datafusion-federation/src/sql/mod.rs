@@ -146,6 +146,27 @@ impl SQLFederationProvider {
     }
 }
 
+/// Whether `plan` holds a node that has to run in `DataFusion`: the unparser refuses a
+/// `MATERIALIZED` CTE and a table function applied to a relation, and writes an
+/// `ASOF JOIN` in a syntax most SQL engines do not read.
+fn runs_only_in_datafusion(plan: &LogicalPlan) -> Result<bool> {
+    let mut found = false;
+    plan.apply_with_subqueries(|node| {
+        found = match node {
+            LogicalPlan::AsOfJoin(_) | LogicalPlan::MaterializedCte(_) => true,
+            // By name, because only the DataFusion fork has the node's type.
+            LogicalPlan::Extension(extension) => extension.node.name() == "TableFunctionApply",
+            _ => false,
+        };
+        Ok(if found {
+            TreeNodeRecursion::Stop
+        } else {
+            TreeNodeRecursion::Continue
+        })
+    })?;
+    Ok(found)
+}
+
 // A filter above DISTINCT ON applies after row selection. Keep it local rather
 // than emitting it as WHERE or referencing a qualifier hidden by a derived table.
 #[recursive::recursive]
@@ -186,6 +207,7 @@ impl FederationProvider for SQLFederationProvider {
 
     fn analyzer(&self, plan: &LogicalPlan) -> Option<FederationAnalyzerForLogicalPlan> {
         if self.executor.can_execute_plan(plan)
+            && !runs_only_in_datafusion(plan).unwrap_or(true)
             && self.can_unparse_recursive_ctes(plan).unwrap_or(false)
             && can_unparse_distinct_on_filters(plan, false).unwrap_or(false)
         {
@@ -419,9 +441,9 @@ impl VirtualExecutionPlan {
     }
 
     /// Whether `plan` unparses to SQL whose top-level `LIMIT` and `OFFSET` are
-    /// exactly `fetch` and `skip`. The unparser writes a fetch held anywhere in
-    /// the outer `SELECT`, such as a sort's or a scan's, into the same clause,
-    /// where it overwrites a `Limit` above it.
+    /// exactly `fetch` and `skip`. The unparser folds a fetch already in the plan,
+    /// such as a sort's, into the same clause, so the SQL can carry a tighter
+    /// count than the `Limit` above it.
     fn sql_limits(&self, plan: &LogicalPlan, skip: usize, fetch: usize) -> bool {
         let Ok(Statement::Query(query)) =
             Unparser::new(self.executor.dialect().as_ref()).plan_to_sql(plan)
@@ -3471,7 +3493,10 @@ mod tests {
         let vp = scan_vp(false);
         let schema = vp.schema();
         let cast = schema_cast::SchemaCastScanExec::new(Arc::new(vp), schema);
-        assert!(cast.supports_limit_pushdown());
+        assert!(!matches!(
+            cast.limit_behavior(),
+            datafusion::physical_plan::LimitBehavior::Stops
+        ));
         let limited = cast.with_fetch(Some(3)).expect("the limit passes through");
         assert_eq!(limit_of(limited.children()[0]), Some(3));
         assert_eq!(sql_of(limited.children()[0]), "SELECT * FROM t LIMIT 3");
@@ -3640,11 +3665,11 @@ mod tests {
         )
     }
 
-    /// A fetch held by a node the unparser writes into the same `SELECT`, a
-    /// sort's or a scan's, would overwrite a pushed `LIMIT`: the scan declines
-    /// a limit its SQL would not carry.
+    /// A limit over a plan that already has a fetch keeps the tighter of the two:
+    /// a sort's fetch shares its `SELECT`, and a scan's own fetch becomes a derived
+    /// table. A limit whose count the SQL would not carry is declined.
     #[test]
-    fn a_limit_the_sql_would_not_carry_is_declined() {
+    fn a_limit_over_a_fetch_keeps_the_tighter_one() {
         let top_k = vp_over(|scan| {
             let sorted = scan.build().expect("scan");
             LogicalPlanBuilder::from(LogicalPlan::Sort(Sort {
@@ -3653,10 +3678,14 @@ mod tests {
                 fetch: Some(10),
             }))
         });
+        let tighter = top_k.with_fetch(Some(3)).expect("taken");
+        assert_eq!(
+            sql_of(&tighter),
+            "SELECT * FROM t ORDER BY t.a ASC NULLS LAST LIMIT 3"
+        );
         assert!(
-            top_k.with_fetch(Some(3)).is_none(),
-            "{}",
-            top_k.final_sql().expect("sql")
+            top_k.with_fetch(Some(20)).is_none(),
+            "the SQL carries LIMIT 10, not 20"
         );
 
         let provider = get_test_table_provider(
@@ -3676,44 +3705,32 @@ mod tests {
             )
             .expect("scan")
         });
-        assert!(
-            fetched_scan.with_fetch(Some(3)).is_none(),
-            "{}",
-            fetched_scan.final_sql().expect("sql")
+        let tighter = fetched_scan.with_fetch(Some(3)).expect("taken");
+        assert_eq!(
+            sql_of(&tighter),
+            "SELECT t.a, t.b, t.c FROM (SELECT * FROM t LIMIT 10) AS t LIMIT 3"
         );
     }
 
-    /// An outer limit the scan declines stays above it. The scan's SQL already
-    /// says `LIMIT 10`, from its own pushed-down fetch, so it cannot take a
-    /// tighter limit; had it reported that fetch, `LimitPushdown` would have
-    /// taken the outer limit as satisfied and dropped it.
+    /// An outer limit the scan declines stays above it. The scan holds a filter, so
+    /// it keeps its `LIMIT 10` and declines the tighter one; had it reported a fetch
+    /// of 10, `LimitPushdown` would have taken the outer limit as satisfied and
+    /// dropped it.
     #[test]
     fn a_declined_outer_limit_stays_above_the_scan() -> Result<()> {
         use datafusion::physical_optimizer::limit_pushdown::LimitPushdown;
         use datafusion::physical_optimizer::PhysicalOptimizerRule;
         use datafusion::physical_plan::limit::GlobalLimitExec;
 
-        let provider = get_test_table_provider(
-            "t".to_string(),
-            TestExecutor {
-                compute_context: "ctx".into(),
-                cannot_federate: None,
-            },
-        );
-        let fetched_scan = vp_over(|_| {
-            LogicalPlanBuilder::scan_with_filters_fetch(
-                "t",
-                datafusion::datasource::provider_as_source(provider),
-                None,
-                vec![],
-                Some(10),
-            )
-            .expect("scan")
-        });
-        let limited = fetched_scan
-            .with_fetch(Some(10))
-            .expect("the SQL carries LIMIT 10");
+        let limited = scan_vp(false).with_fetch(Some(10)).expect("taken");
+        let mut limited = limited
+            .downcast_ref::<VirtualExecutionPlan>()
+            .expect("a VirtualExecutionPlan")
+            .clone();
+        limited.filters = vec![datafusion::physical_expr::expressions::lit(true)];
+        let limited: Arc<dyn ExecutionPlan> = Arc::new(limited);
         assert_eq!(sql_of(&limited), "SELECT * FROM t LIMIT 10");
+        assert!(limited.with_fetch(Some(3)).is_none(), "the control");
 
         let plan: Arc<dyn ExecutionPlan> = Arc::new(GlobalLimitExec::new(limited, 0, Some(3)));
         let optimized = LimitPushdown::new().optimize(plan, &ConfigOptions::default())?;

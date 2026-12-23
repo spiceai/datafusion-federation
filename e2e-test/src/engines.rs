@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 #[cfg(feature = "duckdb")]
+use datafusion::arrow::ipc::reader::StreamReader;
+#[cfg(feature = "duckdb")]
 use datafusion::sql::unparser::dialect::DuckDBDialect;
 use datafusion::{
     arrow::{
@@ -72,12 +74,29 @@ impl DuckDbExecutor {
     fn query(&self, sql: &str) -> Result<(SchemaRef, Vec<RecordBatch>)> {
         let conn = self.conn.lock().expect("duckdb mutex poisoned");
         let mut stmt = conn.prepare(sql).map_err(|e| remote_err("duckdb", e))?;
-        let batches: Vec<RecordBatch> = stmt
+        let batches: Vec<_> = stmt
             .query_arrow([])
             .map_err(|e| remote_err("duckdb", e))?
             .collect();
-        Ok((stmt.schema(), batches))
+        from_arrow_59(&stmt.schema(), &batches)
     }
+}
+
+/// Re-reads duckdb-rs's Arrow 59 batches as the Arrow version `DataFusion` uses.
+#[cfg(feature = "duckdb")]
+fn from_arrow_59(
+    schema: &arrow_59::datatypes::Schema,
+    batches: &[arrow_59::array::RecordBatch],
+) -> Result<(SchemaRef, Vec<RecordBatch>)> {
+    let mut writer = arrow_59::ipc::writer::StreamWriter::try_new(vec![], schema)
+        .map_err(|e| remote_err("duckdb", e))?;
+    for batch in batches {
+        writer.write(batch).map_err(|e| remote_err("duckdb", e))?;
+    }
+    let bytes = writer.into_inner().map_err(|e| remote_err("duckdb", e))?;
+    let reader = StreamReader::try_new(bytes.as_slice(), None)?;
+    let schema = reader.schema();
+    Ok((schema, reader.collect::<std::result::Result<_, _>>()?))
 }
 
 #[cfg(feature = "duckdb")]

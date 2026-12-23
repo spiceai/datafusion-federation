@@ -25,7 +25,8 @@ use datafusion::{
     },
     error::DataFusionError,
     logical_expr::{
-        expr::Alias, Aggregate, Distinct, LogicalPlan, Projection, TableScanBuilder, Unnest, Window,
+        expr::Alias, logical_plan::MaterializedCtePlan, utils::passthrough_field_index, Aggregate,
+        Distinct, LogicalPlan, Projection, TableScanBuilder, Unnest, Window,
     },
     optimizer::{optimizer::ApplyOrder, utils::NamePreserver, OptimizerConfig, OptimizerRule},
     prelude::Expr,
@@ -61,10 +62,6 @@ impl OptimizerRule for OptimizeProjectionsFederation {
 
     fn apply_order(&self) -> Option<ApplyOrder> {
         None
-    }
-
-    fn supports_rewrite(&self) -> bool {
-        true
     }
 
     fn rewrite(
@@ -118,16 +115,18 @@ fn optimize_projections(
             let (group_by_reqs, aggregate_reqs) = indices.split_off(n_group_exprs);
 
             // Get absolutely necessary GROUP BY fields:
-            let group_by_expr_existing = aggregate
+            let group_by_input_indices = aggregate
                 .group_expr
                 .iter()
-                .map(|group_by_expr| group_by_expr.schema_name().to_string())
+                .map(|group_by_expr| {
+                    passthrough_field_index(group_by_expr, aggregate.input.schema())
+                })
                 .collect::<Vec<_>>();
 
             let new_group_bys = if let Some(simplest_groupby_indices) =
                 get_required_group_by_exprs_indices(
                     aggregate.input.schema(),
-                    &group_by_expr_existing,
+                    &group_by_input_indices,
                 ) {
                 // Some of the fields in the GROUP BY may be required by the
                 // parent even if these fields are unnecessary in terms of
@@ -314,11 +313,20 @@ fn optimize_projections(
                 })
                 .collect::<Result<Vec<_>>>()?
         }
+        LogicalPlan::MaterializedCte(MaterializedCtePlan::Cte(cte)) => {
+            // The scans of the CTE are leaves with the schema of its body, so the
+            // body keeps every column. The continuation is the output.
+            vec![
+                RequiredIndicies::new_for_all_exprs(&cte.cte),
+                RequiredIndicies::new_from_indices(indices.into_inner()),
+            ]
+        }
         LogicalPlan::EmptyRelation(_)
         | LogicalPlan::RecursiveQuery(_)
         | LogicalPlan::Statement(_)
         | LogicalPlan::Values(_)
-        | LogicalPlan::DescribeTable(_) => {
+        | LogicalPlan::MaterializedCte(MaterializedCtePlan::Scan(_))
+        | LogicalPlan::Show(_) => {
             // These operators have no inputs, so stop the optimization process.
             return Ok(Transformed::no(plan));
         }
@@ -338,6 +346,19 @@ fn optimize_projections(
             vec![
                 left_indices.with_projection_beneficial(),
                 right_indices.with_projection_beneficial(),
+            ]
+        }
+        LogicalPlan::AsOfJoin(join) => {
+            // The output is always the left fields followed by the right ones.
+            let (left_indices, right_indices) =
+                indices.split_off(join.left.schema().fields().len());
+            vec![
+                left_indices
+                    .with_plan_exprs(&plan, join.left.schema())?
+                    .with_projection_beneficial(),
+                right_indices
+                    .with_plan_exprs(&plan, join.right.schema())?
+                    .with_projection_beneficial(),
             ]
         }
         // these nodes are explicitly rewritten in the match statement above
