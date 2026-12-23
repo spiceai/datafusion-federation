@@ -2,8 +2,9 @@ use datafusion::{
     common::{
         error::Result,
         tree_node::{Transformed, TreeNodeRecursion},
+        ScalarValue,
     },
-    logical_expr::{Distinct, LogicalPlan},
+    logical_expr::{utils::split_conjunction, Distinct, Expr, LogicalPlan},
     optimizer::{push_down_filter::PushDownFilter, ApplyOrder, OptimizerConfig, OptimizerRule},
 };
 
@@ -61,17 +62,26 @@ impl OptimizerRule for PushDownFilterFederation {
     }
 }
 
+/// Whether one of the conditions joined by `AND` in `predicate` is the literal `FALSE`.
+fn is_false(predicate: &Expr) -> bool {
+    split_conjunction(predicate)
+        .iter()
+        .any(|expr| matches!(expr, Expr::Literal(ScalarValue::Boolean(Some(false)), _)))
+}
+
 fn should_run_rule_for_node(node: &LogicalPlan, filter_sql_operators: bool) -> Result<bool> {
     if let LogicalPlan::Filter(x) = node {
         // The inner rule can merge filters and recurse past this wrapper.
         // Keep every DISTINCT ON boundary intact before delegating to it. It also
-        // moves a subquery that reads the right side of an ASOF JOIN to the left side.
-        let mut boundary = false;
+        // moves a subquery that reads the right side of an ASOF JOIN to the left side,
+        // and replaces `WHERE FALSE` with a relation of no rows, which has no SQL.
+        let mut boundary = is_false(&x.predicate);
         x.input.apply_with_subqueries(|input| {
-            boundary |= matches!(
-                input,
-                LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::AsOfJoin(_)
-            );
+            boundary |= match input {
+                LogicalPlan::Distinct(Distinct::On(_)) | LogicalPlan::AsOfJoin(_) => true,
+                LogicalPlan::Filter(filter) => is_false(&filter.predicate),
+                _ => false,
+            };
             Ok(if boundary {
                 TreeNodeRecursion::Stop
             } else {

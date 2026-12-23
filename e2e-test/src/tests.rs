@@ -539,8 +539,8 @@ async fn sqlite_table_function_over_a_relation_runs_locally() -> Result<()> {
     .await
 }
 
-/// Filter pushdown turns `WHERE FALSE` into a relation with no rows, which the
-/// unparser writes as a `SELECT` with no `FROM`: one row instead of none.
+/// DataFusion's filter pushdown turns `WHERE FALSE` into a relation with no rows,
+/// which the unparser writes as a `SELECT` with no `FROM`: one row instead of none.
 #[tokio::test]
 async fn sqlite_where_false_returns_no_rows() -> Result<()> {
     assert_sqlite_rows(
@@ -566,7 +566,14 @@ async fn sqlite_where_false_returns_no_rows() -> Result<()> {
          LEFT JOIN (SELECT id FROM measurements WHERE FALSE) b ON a.id = b.id ORDER BY a.id",
         &["1|NULL", "2|NULL", "3|NULL"],
     )
-    .await
+    .await?;
+    let plan = plan_text(
+        &sqlite_ctx().await?,
+        "EXPLAIN SELECT id FROM measurements WHERE id > 1 AND FALSE",
+    )
+    .await?;
+    assert_eq!(plan.matches("base_sql=").count(), 1, "{plan}");
+    assert_sqlite_rows("SELECT id FROM measurements WHERE id > 1 AND FALSE", &[]).await
 }
 
 /// A subquery the provider refuses reads the same provider as the query around it,
@@ -577,6 +584,16 @@ async fn sqlite_refused_scalar_subquery_still_federates_its_scans() -> Result<()
         "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM measurements) \
          SELECT max(c.id) FROM c JOIN c d ON c.id = d.id) AS top FROM measurements ORDER BY id",
         &["1|3", "2|3", "3|3"],
+    )
+    .await?;
+    // The name of the subquery's column is not valid as an unquoted identifier.
+    assert_sqlite_rows(
+        "SELECT id, (WITH c AS MATERIALIZED (SELECT id FROM measurements) \
+         SELECT max(c.id) FROM c JOIN c d ON c.id = d.id) AS top FROM measurements \
+         WHERE id IN (SELECT id AS \"Key.Id\" FROM measurements WHERE id > 1) \
+         AND id IN (WITH e AS MATERIALIZED (SELECT id FROM measurements) \
+         SELECT e.id FROM e JOIN e f ON e.id = f.id) ORDER BY id",
+        &["2|3", "3|3"],
     )
     .await?;
     assert_sqlite_rows(

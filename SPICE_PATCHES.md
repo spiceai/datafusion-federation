@@ -28,7 +28,7 @@ this line was cut from) and `git diff upstream/main 1f12127 --stat`, with upstre
 | `ASOF JOIN` runs in DataFusion | The query fails on an engine without that syntax | `sqlite_asof_join_runs_locally` |
 | `MATERIALIZED` CTEs run in DataFusion | The query fails: the unparser refuses them | `sqlite_materialized_cte_runs_locally` |
 | A table function over a relation runs in DataFusion | The query fails: the unparser refuses it | `sqlite_table_function_over_a_relation_runs_locally` |
-| A query with a relation of no rows is split, so that relation is never sent | `WHERE FALSE` returns a row, because the unparser writes it as a `SELECT` with no `FROM` | `sqlite_where_false_returns_no_rows` |
+| `WHERE FALSE` stays a filter, and a plan with a relation of no rows is declined | `WHERE FALSE` returns a row, because the unparser writes it as a `SELECT` with no `FROM` | `sqlite_where_false_returns_no_rows`, `a_plan_with_a_relation_of_no_rows_is_declined` |
 | The subqueries of a refused plan federate on their own | A `MATERIALIZED` CTE in a scalar subquery fails with "cannot scan" | `sqlite_refused_scalar_subquery_still_federates_its_scans` |
 | A filter stays above an `ASOF JOIN` before federation | A correlated `EXISTS` over the right side fails | `sqlite_exists_over_the_right_side_of_an_asof_join` |
 

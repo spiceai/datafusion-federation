@@ -149,7 +149,7 @@ impl SQLFederationProvider {
 /// Whether `plan` holds a node that has to run in `DataFusion`: the unparser refuses a
 /// `MATERIALIZED` CTE and a table function applied to a relation, and writes an
 /// `ASOF JOIN` in a syntax most SQL engines do not read. It writes a relation with no
-/// rows, which filter pushdown makes of `WHERE FALSE`, as a `SELECT` with no `FROM`,
+/// rows, which optimizer rules make of `WHERE FALSE`, as a `SELECT` with no `FROM`,
 /// which returns one row.
 fn runs_only_in_datafusion(plan: &LogicalPlan) -> Result<bool> {
     let mut found = false;
@@ -3172,6 +3172,25 @@ mod tests {
                 .contains("expected the 1 placeholder column"),
             "{error}"
         );
+    }
+
+    /// The unparser would write the relation as a `SELECT` that returns one row.
+    #[test]
+    fn a_plan_with_a_relation_of_no_rows_is_declined() -> Result<()> {
+        let provider = SQLFederationProvider::new(Arc::new(SortingExecutor(true)));
+        for (one_row, federates) in [(true, true), (false, false)] {
+            let plan = LogicalPlanBuilder::empty(one_row)
+                .project([lit(1)])?
+                .build()?;
+            assert_eq!(
+                matches!(
+                    provider.analyzer(&plan),
+                    Some(FederationAnalyzerForLogicalPlan::With(_))
+                ),
+                federates
+            );
+        }
+        Ok(())
     }
 
     // ── sort pushdown into the federated scan ────────────────────────────────

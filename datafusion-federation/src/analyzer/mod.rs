@@ -2,7 +2,7 @@ mod scan_result;
 
 use crate::{FederatedTableProviderAdaptor, FederatedTableSource, FederationProviderRef};
 use crate::{FederationAnalyzerForLogicalPlan, FederationProvider};
-use datafusion::logical_expr::{col, expr::Exists, expr::InSubquery, LogicalPlanBuilder};
+use datafusion::logical_expr::{expr::Exists, expr::InSubquery, LogicalPlanBuilder};
 use datafusion::optimizer::optimize_unions::OptimizeUnions;
 #[cfg(not(feature = "sql"))]
 use datafusion::optimizer::push_down_filter::PushDownFilter;
@@ -599,16 +599,7 @@ impl FederationAnalyzerRule {
                 // ScalarSubqueryToJoin optimizer rule doesn't support federated node (LogicalPlan::Extension(_)) as subquery
                 // Wrap a `non-op` Projection LogicalPlan outside the federated node to facilitate ScalarSubqueryToJoin optimization
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::ScalarSubquery(
                         subquery.with_plan(projection_plan.into()),
@@ -635,16 +626,7 @@ impl FederationAnalyzerRule {
                 // DecorrelatePredicateSubquery optimizer rule doesn't support federated node (LogicalPlan::Extension(_)) as subquery
                 // Wrap a `non-op` Projection LogicalPlan outside the federated node to facilitate DecorrelatePredicateSubquery optimization
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
                         in_subquery.expr.clone(),
@@ -676,16 +658,7 @@ impl FederationAnalyzerRule {
                 // (LogicalPlan::Extension(_)) as subquery.
                 // Wrap a no-op Projection outside the federated node to facilitate optimization.
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::Exists(Exists {
                         subquery: exists.subquery.with_plan(projection_plan.into()),
@@ -757,6 +730,15 @@ fn get_plan_provider_recursively(
     })?;
 
     Ok(providers)
+}
+
+/// Wraps `plan` in a projection of its own columns, taken as they are rather than
+/// parsed from their names, which would lower-case them and split them at a dot.
+fn project_all_columns(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let columns = plan.schema().columns().into_iter().map(Expr::Column);
+    LogicalPlanBuilder::from(plan)
+        .project(columns.collect::<Vec<_>>())?
+        .build()
 }
 
 fn wrap_projection(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -1089,7 +1071,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::common::TableReference;
     use datafusion::config::ConfigOptions;
-    use datafusion::logical_expr::{lit, DmlStatement, EmptyRelation, WriteOp};
+    use datafusion::logical_expr::{col, lit, DmlStatement, EmptyRelation, WriteOp};
     use datafusion::optimizer::analyzer::AnalyzerRule;
     use std::sync::Arc;
 
