@@ -441,12 +441,12 @@ impl FederationAnalyzerRule {
             && (!(sole_provider == exprs_result) || exprs_result.is_ambiguous());
 
         // If all sources are federated to the same provider
-        if let ScanResult::Distinct(provider) = sole_provider {
+        if let ScanResult::Distinct(provider) = &sole_provider {
             let prepared_plan = if matches!(plan, LogicalPlan::Analyze(_) | LogicalPlan::Explain(_))
             {
                 plan.clone()
             } else {
-                Self::optimize_for_provider(&provider, plan.clone(), config)?
+                Self::optimize_for_provider(provider, plan.clone(), config)?
             };
 
             // Explain and Analyze wrappers stay in the DataFusion plan so their
@@ -466,7 +466,7 @@ impl FederationAnalyzerRule {
             match (is_root, provider_analyzer) {
                 (false, Some(FederationAnalyzerForLogicalPlan::With(_))) => {
                     // The largest sub-plan is higher up.
-                    return Ok((None, ScanResult::Distinct(provider)));
+                    return Ok((None, sole_provider));
                 }
                 (true, Some(FederationAnalyzerForLogicalPlan::With(analyzer))) => {
                     // If this is the root plan node; federate the entire plan
@@ -534,6 +534,19 @@ impl FederationAnalyzerRule {
 
         // Optimize expressions if needed
         let new_expressions = if optimize_expressions {
+            // The outer projection rule does not visit expression subqueries. When
+            // the provider refuses this node, prune them before wrapping their scans.
+            #[cfg(feature = "sql")]
+            let plan = if let ScanResult::Distinct(_) = sole_provider {
+                let rule = crate::sql::optimizer::OptimizeProjectionsFederation::new();
+                let context = OptimizerContext::new();
+                &plan
+                    .clone()
+                    .map_subqueries(|p| rule.rewrite(p, &context))?
+                    .data
+            } else {
+                plan
+            };
             self.analyze_plan_exprs(plan, config, providers, explain_context)?
         } else {
             plan.expressions()

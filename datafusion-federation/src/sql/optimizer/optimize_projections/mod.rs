@@ -248,8 +248,7 @@ fn optimize_projections(
         | LogicalPlan::Filter(_)
         | LogicalPlan::Repartition(_)
         | LogicalPlan::Union(_)
-        | LogicalPlan::SubqueryAlias(_)
-        | LogicalPlan::Distinct(Distinct::On(_)) => {
+        | LogicalPlan::SubqueryAlias(_) => {
             // Pass index requirements from the parent as well as column indices
             // that appear in this plan's expressions to its child. All these
             // operators benefit from "small" inputs, so the projection_beneficial
@@ -263,6 +262,11 @@ fn optimize_projections(
                         .with_plan_exprs(&plan, input.schema())
                 })
                 .collect::<Result<_>>()?
+        }
+        LogicalPlan::Distinct(Distinct::On(distinct)) => {
+            // DISTINCT ON has its own select list, so its output positions are
+            // not input positions. Include the keys and ordering expressions too.
+            vec![RequiredIndicies::new().with_plan_exprs(&plan, distinct.input.schema())?]
         }
         LogicalPlan::Limit(_) => {
             // Pass index requirements from the parent as well as column indices

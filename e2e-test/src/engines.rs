@@ -15,6 +15,7 @@ use datafusion::{
         datatypes::{DataType, Field, Schema, SchemaRef},
     },
     error::{DataFusionError, Result},
+    logical_expr::LogicalPlan,
     physical_plan::{stream::RecordBatchStreamAdapter, PhysicalExpr, SendableRecordBatchStream},
     sql::unparser::dialect::{Dialect, SqliteDialect},
 };
@@ -243,6 +244,8 @@ fn json_scalar(value: Option<&serde_json::Value>) -> String {
 /// Federates to an in-memory SQLite database.
 pub struct SqliteExecutor {
     conn: Mutex<rusqlite::Connection>,
+    pub scans_only: bool,
+    pub queries: Mutex<Vec<String>>,
 }
 
 impl SqliteExecutor {
@@ -262,6 +265,8 @@ impl SqliteExecutor {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            scans_only: false,
+            queries: Mutex::default(),
         })
     }
 
@@ -309,12 +314,22 @@ impl SQLExecutor for SqliteExecutor {
         Arc::new(SqliteDialect {})
     }
 
+    fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
+        !self.scans_only
+            || matches!(plan, LogicalPlan::TableScan(_))
+            || matches!(plan, LogicalPlan::Projection(p) if matches!(p.input.as_ref(), LogicalPlan::TableScan(_)))
+    }
+
     fn execute(
         &self,
         query: &str,
         schema: SchemaRef,
         _filters: &[Arc<dyn PhysicalExpr>],
     ) -> Result<SendableRecordBatchStream> {
+        self.queries
+            .lock()
+            .expect("query log")
+            .push(query.to_owned());
         let batches = self.query(query, &schema)?;
         Ok(stream(schema, batches))
     }

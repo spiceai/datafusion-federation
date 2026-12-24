@@ -5,7 +5,7 @@
 
 #[cfg(feature = "duckdb")]
 use crate::duckdb_ctx;
-use crate::{plan_text, run, sqlite_ctx, QUERY, TABLE};
+use crate::{engines::SqliteExecutor, federated_context, plan_text, run, sqlite_ctx, QUERY, TABLE};
 use datafusion::{
     arrow::util::display::{ArrayFormatter, FormatOptions},
     error::Result,
@@ -462,14 +462,18 @@ async fn duckdb_distinct_on_anonymous_subquery_filter_stays_local() -> Result<()
 async fn assert_sqlite_rows(sql: &str, expected: &[&str]) -> Result<()> {
     assert_rows(sqlite_ctx().await?, sql, expected).await?;
 
-    let state = SessionStateBuilder::from(sqlite_ctx().await?.state())
+    assert_rows(with_sql_analyzer(sqlite_ctx().await?), sql, expected).await
+}
+
+fn with_sql_analyzer(ctx: SessionContext) -> SessionContext {
+    let state = SessionStateBuilder::from(ctx.state())
         .with_analyzer_rules(vec![
             Arc::new(federation_analyzer_rule()),
             Arc::new(ResolveGroupingFunction::new()),
             Arc::new(TypeCoercion::new()),
         ])
         .build();
-    assert_rows(SessionContext::new_with_state(state), sql, expected).await
+    SessionContext::new_with_state(state)
 }
 
 /// Compares the rows of `sql`, one `|`-separated line per row with `NULL` spelled
@@ -601,6 +605,61 @@ async fn sqlite_refused_scalar_subquery_still_federates_its_scans() -> Result<()
          ASOF JOIN measurements b MATCH_CONDITION (a.id > b.id)) AS previous \
          FROM measurements ORDER BY id",
         &["1|2", "2|2", "3|2"],
+    )
+    .await
+}
+
+async fn assert_refused_subquery(sql: &str, rows: &[&str], expected: [&str; 2]) -> Result<()> {
+    let mut executor = SqliteExecutor::new()?;
+    executor.scans_only = true;
+    let executor = Arc::new(executor);
+    let ctx = federated_context(executor.clone()).await?;
+    assert_rows(with_sql_analyzer(ctx), sql, rows).await?;
+
+    let mut queries = executor.queries.lock().expect("query log");
+    queries.sort();
+    assert_eq!(*queries, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_scalar_subquery() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT name FROM measurements WHERE value > (SELECT avg(value) FROM measurements)",
+        &["gamma"],
+        [
+            "SELECT `measurements`.`name`, `measurements`.`value` FROM `measurements`",
+            "SELECT `measurements`.`value` FROM `measurements`",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_in_subquery() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT name FROM measurements WHERE id IN \
+         (SELECT id FROM measurements WHERE length(arrow_typeof(id)) > 3) ORDER BY name",
+        &["alpha", "beta", "gamma"],
+        [
+            "SELECT `measurements`.`id` FROM `measurements`",
+            "SELECT `measurements`.`id`, `measurements`.`name` FROM `measurements`",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_distinct_on_subquery() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT name FROM measurements WHERE value > \
+         (SELECT d FROM (SELECT DISTINCT ON (id) id, 1 AS b, 2 AS c, 3 AS d \
+          FROM measurements ORDER BY id) dt LIMIT 1)",
+        &["gamma"],
+        [
+            "SELECT `measurements`.`id` FROM `measurements`",
+            "SELECT `measurements`.`name`, `measurements`.`value` FROM `measurements`",
+        ],
     )
     .await
 }
