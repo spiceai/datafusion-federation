@@ -61,9 +61,15 @@ fn overwrite_default_schema(state: &SessionState, schema: Arc<dyn SchemaProvider
 
 /// Builds a session whose only table is `TABLE`, federated to `executor`.
 async fn federated_context(executor: Arc<dyn SQLExecutor>) -> Result<SessionContext> {
+    federated_context_with_tables(executor, &[TABLE]).await
+}
+
+async fn federated_context_with_tables(
+    executor: Arc<dyn SQLExecutor>,
+    tables: &[&str],
+) -> Result<SessionContext> {
     let provider = Arc::new(SQLFederationProvider::new(executor));
-    let schema_provider =
-        Arc::new(SQLSchemaProvider::new_with_tables(provider, vec![TABLE.to_string()]).await?);
+    let schema_provider = Arc::new(SQLSchemaProvider::new_with_tables(provider, tables).await?);
 
     let state = datafusion_federation::default_session_state();
     overwrite_default_schema(&state, schema_provider)?;

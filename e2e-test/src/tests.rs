@@ -5,7 +5,10 @@
 
 #[cfg(feature = "duckdb")]
 use crate::duckdb_ctx;
-use crate::{engines::SqliteExecutor, federated_context, plan_text, run, sqlite_ctx, QUERY, TABLE};
+use crate::{
+    engines::SqliteExecutor, federated_context_with_tables, plan_text, run, sqlite_ctx, QUERY,
+    TABLE,
+};
 use datafusion::{
     arrow::util::display::{ArrayFormatter, FormatOptions},
     error::Result,
@@ -609,11 +612,17 @@ async fn sqlite_refused_scalar_subquery_still_federates_its_scans() -> Result<()
     .await
 }
 
-async fn assert_refused_subquery(sql: &str, rows: &[&str], expected: [&str; 2]) -> Result<()> {
+async fn assert_refused_subquery<const N: usize>(
+    sql: &str,
+    rows: &[&str],
+    expected: [&str; N],
+) -> Result<()> {
     let mut executor = SqliteExecutor::new()?;
     executor.scans_only = true;
+    executor.add_customer_orders()?;
     let executor = Arc::new(executor);
-    let ctx = federated_context(executor.clone()).await?;
+    let ctx =
+        federated_context_with_tables(executor.clone(), &[TABLE, "customer", "orders"]).await?;
     assert_rows(with_sql_analyzer(ctx), sql, rows).await?;
 
     let mut queries = executor.queries.lock().expect("query log");
@@ -659,6 +668,62 @@ async fn sqlite_prunes_refused_distinct_on_subquery() -> Result<()> {
         [
             "SELECT `measurements`.`id` FROM `measurements`",
             "SELECT `measurements`.`name`, `measurements`.`value` FROM `measurements`",
+        ],
+    )
+    .await
+}
+
+const CUSTOMER_AND_ORDER_SCANS: [&str; 3] = [
+    "SELECT `customer`.`c_acctbal` FROM `customer`",
+    "SELECT `customer`.`c_custkey`, `customer`.`c_name`, `customer`.`c_acctbal` FROM `customer`",
+    "SELECT `orders`.`o_custkey` FROM `orders`",
+];
+
+#[tokio::test]
+async fn sqlite_prunes_refused_not_exists_subquery() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT c_name FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM customer) \
+         AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)",
+        &["gamma"],
+        CUSTOMER_AND_ORDER_SCANS,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_exists_subquery() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT c_name FROM customer WHERE c_acctbal > (SELECT avg(c_acctbal) FROM customer) \
+         AND EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)",
+        &["beta"],
+        CUSTOMER_AND_ORDER_SCANS,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_exists_with_local_expression() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT c_name FROM customer WHERE length(arrow_typeof(c_custkey)) > 3 \
+         AND NOT EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey)",
+        &["gamma"],
+        [
+            "SELECT `customer`.`c_custkey`, `customer`.`c_name` FROM `customer`",
+            "SELECT `orders`.`o_custkey` FROM `orders`",
+        ],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn sqlite_prunes_refused_exists_keeps_predicate_columns() -> Result<()> {
+    assert_refused_subquery(
+        "SELECT c_name FROM customer WHERE length(arrow_typeof(c_custkey)) > 3 \
+         AND EXISTS (SELECT * FROM orders WHERE o_custkey = c_custkey AND o_status = 'open')",
+        &["alpha"],
+        [
+            "SELECT `customer`.`c_custkey`, `customer`.`c_name` FROM `customer`",
+            "SELECT `orders`.`o_custkey`, `orders`.`o_status` FROM `orders`",
         ],
     )
     .await

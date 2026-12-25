@@ -538,11 +538,12 @@ impl FederationAnalyzerRule {
             // the provider refuses this node, prune them before wrapping their scans.
             #[cfg(feature = "sql")]
             let plan = if let ScanResult::Distinct(_) = sole_provider {
-                let rule = crate::sql::optimizer::OptimizeProjectionsFederation::new();
                 let context = OptimizerContext::new();
                 &plan
                     .clone()
-                    .map_subqueries(|p| rule.rewrite(p, &context))?
+                    .map_expressions(|expr| {
+                        expr.transform_down(|e| Self::prune_subquery(e, &context))
+                    })?
                     .data
             } else {
                 plan
@@ -564,6 +565,36 @@ impl FederationAnalyzerRule {
 
         // Return the federated plan
         Ok((Some(new_plan), ScanResult::Ambiguous))
+    }
+
+    #[cfg(feature = "sql")]
+    fn prune_subquery(mut expr: Expr, context: &OptimizerContext) -> Result<Transformed<Expr>> {
+        let (subquery, exists) = match &mut expr {
+            Expr::Exists(e) => (&mut e.subquery, true),
+            Expr::ScalarSubquery(s) => (s, false),
+            Expr::InSubquery(e) => (&mut e.subquery, false),
+            Expr::SetComparison(e) => (&mut e.subquery, false),
+            _ => return Ok(Transformed::no(expr)),
+        };
+
+        // EXISTS only tests for rows. Replace the outermost column list with
+        // SELECT 1 so filters still determine which input columns are needed.
+        let plan = match subquery.subquery.as_ref() {
+            LogicalPlan::Projection(p)
+                if exists
+                    && !subquery.outer_ref_columns.is_empty()
+                    && p.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                LogicalPlan::Projection(Projection::try_new(
+                    vec![datafusion::prelude::lit(1)],
+                    Arc::clone(&p.input),
+                )?)
+            }
+            plan => plan.clone(),
+        };
+        let rule = crate::sql::optimizer::OptimizeProjectionsFederation::new();
+        subquery.subquery = Arc::new(rule.rewrite(plan, context)?.data);
+        Ok(Transformed::yes(expr))
     }
 
     /// Analyzes all exprs of a plan

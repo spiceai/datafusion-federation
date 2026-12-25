@@ -270,6 +270,19 @@ impl SqliteExecutor {
         })
     }
 
+    pub fn add_customer_orders(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("sqlite mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE customer (c_custkey INTEGER, c_name TEXT, c_acctbal REAL);
+                 INSERT INTO customer VALUES (1, 'alpha', 0), (2, 'beta', 20), (3, 'gamma', 25);
+                 CREATE TABLE orders (o_orderkey INTEGER, o_custkey INTEGER, o_status TEXT);
+                 INSERT INTO orders VALUES (10, 1, 'open'), (11, 2, 'closed');",
+            )
+            .map_err(|e| remote_err("sqlite", e))
+    }
+
     /// SQLite is untyped at the row level, so rows are read positionally and
     /// converted according to `schema` — which the unparser derives from the same
     /// projection order it emitted.
