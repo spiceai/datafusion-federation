@@ -25,23 +25,23 @@ tokio = { version = "1.41", features = ["full"] }
 [patch.crates-io]
 duckdb = { git = "https://github.com/spiceai/duckdb-rs.git", rev = "40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9" } # branch: spiceai-1.4.4 (DuckDB 1.4.4, arrow 59)
 
-# arrow-rs 60 with spice patches (ObjectVersionType + new_with_meta for Azure compatibility) — branch: spiceai-60-patches
-arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
-parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "14132c404d474596f591d9260ccf3978c808c95b" }
+# arrow-rs 60 with spice patches (ObjectVersionType + new_with_meta for Azure compatibility) — branch: spiceai-60
+arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-array = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-buffer = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-cast = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-csv = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-data = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-flight = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-ipc = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-json = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-ord = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-row = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-schema = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-select = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+arrow-string = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
+parquet = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
 
 # DataFusion 56.1.0 with Spice SQL semantics patches — branch: sgrebnov/spiceai-56.1-patches.
 # Spice links this crate against its DataFusion fork, so the tests here run against the same fork.
