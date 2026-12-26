@@ -750,3 +750,75 @@ mod test {
         );
     }
 }
+
+#[cfg(test)]
+mod required_struct_children {
+    use datafusion::arrow::{
+        array::{Int32Builder, RecordBatch, StringArray, StringBuilder, StructBuilder},
+        datatypes::{DataType, Field, Schema, SchemaRef},
+    };
+    use std::sync::Arc;
+
+    use crate::schema_cast::record_convert::try_cast_to;
+
+    fn output_schema() -> SchemaRef {
+        Arc::new(Schema::new(vec![Field::new(
+            "struct",
+            DataType::Struct(
+                vec![
+                    Field::new("name", DataType::Utf8, false),
+                    Field::new("age", DataType::Int32, false),
+                ]
+                .into(),
+            ),
+            true,
+        )]))
+    }
+
+    /// A null struct between two values keeps its place when the struct's own fields are
+    /// required, and the output column takes the expected schema's name.
+    #[test]
+    fn a_null_struct_with_required_fields_keeps_its_row() {
+        let input = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "struct_string",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![
+                Some(r#"{"name":"John","age":30}"#),
+                None,
+                None,
+                Some(r#"{"name":"Jane","age":25}"#),
+            ]))],
+        )
+        .expect("the input batch should build");
+
+        let mut structs = StructBuilder::new(
+            vec![
+                Field::new("name", DataType::Utf8, false),
+                Field::new("age", DataType::Int32, false),
+            ],
+            vec![
+                Box::new(StringBuilder::new()),
+                Box::new(Int32Builder::new()),
+            ],
+        );
+        for row in [Some(("John", 30)), None, None, Some(("Jane", 25))] {
+            let names = structs
+                .field_builder::<StringBuilder>(0)
+                .expect("the name builder");
+            names.append_option(row.map(|(name, _)| name));
+            let ages = structs
+                .field_builder::<Int32Builder>(1)
+                .expect("the age builder");
+            ages.append_option(row.map(|(_, age)| age));
+            structs.append(row.is_some());
+        }
+        let expected = RecordBatch::try_new(output_schema(), vec![Arc::new(structs.finish())])
+            .expect("the expected batch should build");
+
+        let actual = try_cast_to(input, output_schema()).expect("the cast should succeed");
+        assert_eq!(actual, expected);
+    }
+}
