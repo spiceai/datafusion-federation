@@ -230,6 +230,7 @@ impl RewriteTableScanAnalyzer {
                         schema: Arc::new(join_schema),
                         null_equality: join.null_equality,
                         null_aware: join.null_aware,
+                        null_aware_value_keys: join.null_aware_value_keys,
                     }))
                 }
                 LogicalPlan::SubqueryAlias(subquery_alias) => Ok(LogicalPlan::SubqueryAlias(
@@ -1270,7 +1271,7 @@ mod tests {
         let unqualified = Column::new_unqualified("a");
         let mut schema = DFSchema::new_with_metadata(
             vec![(None, Arc::new(Field::new("a", DataType::Int64, false)))],
-            Default::default(),
+            datafusion::arrow::datatypes::Metadata::default(),
         )?;
         schema.merge(&DFSchema::try_from_qualified_schema(
             "foo",

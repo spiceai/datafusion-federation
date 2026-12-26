@@ -13,6 +13,7 @@ use datafusion::{
         datatypes::{DataType, Field, Schema, SchemaRef},
     },
     error::{DataFusionError, Result},
+    logical_expr::LogicalPlan,
     physical_plan::{stream::RecordBatchStreamAdapter, PhysicalExpr, SendableRecordBatchStream},
     sql::unparser::dialect::{Dialect, SqliteDialect},
 };
@@ -141,21 +142,24 @@ impl SQLExecutor for DuckDbExecutor {
                 .as_array()
                 .and_then(|nodes| nodes.first())
                 .map(duckdb_node),
-            // `ANALYZE` yields the query profile; its single child is the
-            // `EXPLAIN_ANALYZE` operator wrapping the plan we asked about, which is an
-            // artifact of the statement rather than part of the query.
-            FederatedQueryType::Analyze => value
-                .get("children")
-                .and_then(|c| c.as_array())
-                .and_then(|nodes| nodes.first())
-                .and_then(|explain_analyze| {
-                    explain_analyze
-                        .get("children")
-                        .and_then(|c| c.as_array())
-                        .and_then(|nodes| nodes.first())
-                })
-                .map(duckdb_node),
+            // `ANALYZE` yields the query profile.
+            FederatedQueryType::Analyze => analyzed_plan(&value).map(duckdb_node),
         })
+    }
+}
+
+/// The plan inside a DuckDB query profile: the child of its `EXPLAIN_ANALYZE`
+/// operator. That operator and the ones above it are artifacts of the statement
+/// rather than part of the query.
+fn analyzed_plan(profile: &serde_json::Value) -> Option<&serde_json::Value> {
+    let mut operators = profile.get("operator")?.as_array()?;
+    loop {
+        let operator = operators.first()?;
+        let children = operator.get("children")?.as_array()?;
+        if operator.get("name")?.as_str()? == "EXPLAIN_ANALYZE" {
+            return children.first();
+        }
+        operators = children;
     }
 }
 
@@ -175,17 +179,15 @@ fn last_column_text(batches: &[RecordBatch]) -> Option<String> {
 
 /// Converts one DuckDB plan node, and everything below it, to a [`RemotePlanNode`].
 fn duckdb_node(value: &serde_json::Value) -> RemotePlanNode {
-    // `EXPLAIN` names the operator `name`; the `ANALYZE` profile uses
-    // `operator_name` and adds measured columns beside it.
+    // The `ANALYZE` profile adds measured columns beside the name.
     let name = value
-        .get("operator_name")
-        .or_else(|| value.get("name"))
+        .get("name")
         .and_then(|n| n.as_str())
         .unwrap_or("UNKNOWN");
 
     let mut node = RemotePlanNode::new(name)
-        .with_detail("rows", json_scalar(value.get("operator_cardinality")))
-        .with_detail("timing", json_scalar(value.get("operator_timing")));
+        .with_detail("rows", json_scalar(value.get("intermediate_rows")))
+        .with_detail("timing", json_scalar(value.get("timing")));
 
     if let Some(extra) = value.get("extra_info").and_then(|e| e.as_object()) {
         // JSON object ordering depends on serde_json feature unification.
@@ -224,6 +226,8 @@ fn json_scalar(value: Option<&serde_json::Value>) -> String {
 /// Federates to an in-memory SQLite database.
 pub struct SqliteExecutor {
     conn: Mutex<rusqlite::Connection>,
+    pub scans_only: bool,
+    pub queries: Mutex<Vec<String>>,
 }
 
 impl SqliteExecutor {
@@ -243,7 +247,22 @@ impl SqliteExecutor {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+            scans_only: false,
+            queries: Mutex::default(),
         })
+    }
+
+    pub fn add_customer_orders(&self) -> Result<()> {
+        self.conn
+            .lock()
+            .expect("sqlite mutex poisoned")
+            .execute_batch(
+                "CREATE TABLE customer (c_custkey INTEGER, c_name TEXT, c_acctbal REAL);
+                 INSERT INTO customer VALUES (1, 'alpha', 0), (2, 'beta', 20), (3, 'gamma', 25);
+                 CREATE TABLE orders (o_orderkey INTEGER, o_custkey INTEGER, o_status TEXT);
+                 INSERT INTO orders VALUES (10, 1, 'open'), (11, 2, 'closed');",
+            )
+            .map_err(|e| remote_err("sqlite", e))
     }
 
     /// SQLite is untyped at the row level, so rows are read positionally and
@@ -290,12 +309,22 @@ impl SQLExecutor for SqliteExecutor {
         Arc::new(SqliteDialect {})
     }
 
+    fn can_execute_plan(&self, plan: &LogicalPlan) -> bool {
+        !self.scans_only
+            || matches!(plan, LogicalPlan::TableScan(_))
+            || matches!(plan, LogicalPlan::Projection(p) if matches!(p.input.as_ref(), LogicalPlan::TableScan(_)))
+    }
+
     fn execute(
         &self,
         query: &str,
         schema: SchemaRef,
         _filters: &[Arc<dyn PhysicalExpr>],
     ) -> Result<SendableRecordBatchStream> {
+        self.queries
+            .lock()
+            .expect("query log")
+            .push(query.to_owned());
         let batches = self.query(query, &schema)?;
         Ok(stream(schema, batches))
     }

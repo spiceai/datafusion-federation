@@ -2,7 +2,7 @@ mod scan_result;
 
 use crate::{FederatedTableProviderAdaptor, FederatedTableSource, FederationProviderRef};
 use crate::{FederationAnalyzerForLogicalPlan, FederationProvider};
-use datafusion::logical_expr::{col, expr::Exists, expr::InSubquery, LogicalPlanBuilder};
+use datafusion::logical_expr::{expr::Exists, expr::InSubquery, LogicalPlanBuilder};
 use datafusion::optimizer::optimize_unions::OptimizeUnions;
 #[cfg(not(feature = "sql"))]
 use datafusion::optimizer::push_down_filter::PushDownFilter;
@@ -437,16 +437,16 @@ impl FederationAnalyzerRule {
 
         // Federate Exprs when Exprs provider is ambiguous or Exprs provider differs from the sole_provider of current plan
         // When Exprs provider is the same as sole_provider and non-ambiguous, the larger sub-plan is higher up
-        let optimize_expressions = exprs_result.is_some()
+        let mut optimize_expressions = exprs_result.is_some()
             && (!(sole_provider == exprs_result) || exprs_result.is_ambiguous());
 
         // If all sources are federated to the same provider
-        if let ScanResult::Distinct(provider) = sole_provider {
+        if let ScanResult::Distinct(provider) = &sole_provider {
             let prepared_plan = if matches!(plan, LogicalPlan::Analyze(_) | LogicalPlan::Explain(_))
             {
                 plan.clone()
             } else {
-                Self::optimize_for_provider(&provider, plan.clone(), config)?
+                Self::optimize_for_provider(provider, plan.clone(), config)?
             };
 
             // Explain and Analyze wrappers stay in the DataFusion plan so their
@@ -466,7 +466,7 @@ impl FederationAnalyzerRule {
             match (is_root, provider_analyzer) {
                 (false, Some(FederationAnalyzerForLogicalPlan::With(_))) => {
                     // The largest sub-plan is higher up.
-                    return Ok((None, ScanResult::Distinct(provider)));
+                    return Ok((None, sole_provider));
                 }
                 (true, Some(FederationAnalyzerForLogicalPlan::With(analyzer))) => {
                     // If this is the root plan node; federate the entire plan
@@ -476,7 +476,9 @@ impl FederationAnalyzerRule {
                 }
                 (_, None | Some(FederationAnalyzerForLogicalPlan::Unable)) => {
                     // Provider CAN'T federate this specific plan shape
-                    // Fall through to try federating children instead
+                    // Fall through to try federating children instead. No larger
+                    // sub-plan will carry the subqueries in this node's expressions.
+                    optimize_expressions = exprs_result.is_some();
                 }
             }
         }
@@ -532,6 +534,20 @@ impl FederationAnalyzerRule {
 
         // Optimize expressions if needed
         let new_expressions = if optimize_expressions {
+            // The outer projection rule does not visit expression subqueries. When
+            // the provider refuses this node, prune them before wrapping their scans.
+            #[cfg(feature = "sql")]
+            let plan = if let ScanResult::Distinct(_) = sole_provider {
+                let context = OptimizerContext::new();
+                &plan
+                    .clone()
+                    .map_expressions(|expr| {
+                        expr.transform_down(|e| Self::prune_subquery(e, &context))
+                    })?
+                    .data
+            } else {
+                plan
+            };
             self.analyze_plan_exprs(plan, config, providers, explain_context)?
         } else {
             plan.expressions()
@@ -549,6 +565,36 @@ impl FederationAnalyzerRule {
 
         // Return the federated plan
         Ok((Some(new_plan), ScanResult::Ambiguous))
+    }
+
+    #[cfg(feature = "sql")]
+    fn prune_subquery(mut expr: Expr, context: &OptimizerContext) -> Result<Transformed<Expr>> {
+        let (subquery, exists) = match &mut expr {
+            Expr::Exists(e) => (&mut e.subquery, true),
+            Expr::ScalarSubquery(s) => (s, false),
+            Expr::InSubquery(e) => (&mut e.subquery, false),
+            Expr::SetComparison(e) => (&mut e.subquery, false),
+            _ => return Ok(Transformed::no(expr)),
+        };
+
+        // EXISTS only tests for rows. Replace the outermost column list with
+        // SELECT 1 so filters still determine which input columns are needed.
+        let plan = match subquery.subquery.as_ref() {
+            LogicalPlan::Projection(p)
+                if exists
+                    && !subquery.outer_ref_columns.is_empty()
+                    && p.expr.iter().all(|e| matches!(e, Expr::Column(_))) =>
+            {
+                LogicalPlan::Projection(Projection::try_new(
+                    vec![datafusion::prelude::lit(1)],
+                    Arc::clone(&p.input),
+                )?)
+            }
+            plan => plan.clone(),
+        };
+        let rule = crate::sql::optimizer::OptimizeProjectionsFederation::new();
+        subquery.subquery = Arc::new(rule.rewrite(plan, context)?.data);
+        Ok(Transformed::yes(expr))
     }
 
     /// Analyzes all exprs of a plan
@@ -597,16 +643,7 @@ impl FederationAnalyzerRule {
                 // ScalarSubqueryToJoin optimizer rule doesn't support federated node (LogicalPlan::Extension(_)) as subquery
                 // Wrap a `non-op` Projection LogicalPlan outside the federated node to facilitate ScalarSubqueryToJoin optimization
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::ScalarSubquery(
                         subquery.with_plan(projection_plan.into()),
@@ -633,16 +670,7 @@ impl FederationAnalyzerRule {
                 // DecorrelatePredicateSubquery optimizer rule doesn't support federated node (LogicalPlan::Extension(_)) as subquery
                 // Wrap a `non-op` Projection LogicalPlan outside the federated node to facilitate DecorrelatePredicateSubquery optimization
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::InSubquery(InSubquery::new(
                         in_subquery.expr.clone(),
@@ -674,16 +702,7 @@ impl FederationAnalyzerRule {
                 // (LogicalPlan::Extension(_)) as subquery.
                 // Wrap a no-op Projection outside the federated node to facilitate optimization.
                 if matches!(new_subquery, LogicalPlan::Extension(_)) {
-                    let all_columns = new_subquery
-                        .schema()
-                        .fields()
-                        .iter()
-                        .map(|field| col(field.name()))
-                        .collect::<Vec<_>>();
-
-                    let projection_plan = LogicalPlanBuilder::from(new_subquery)
-                        .project(all_columns)?
-                        .build()?;
+                    let projection_plan = project_all_columns(new_subquery)?;
 
                     return Ok(Transformed::yes(Expr::Exists(Exists {
                         subquery: exists.subquery.with_plan(projection_plan.into()),
@@ -755,6 +774,15 @@ fn get_plan_provider_recursively(
     })?;
 
     Ok(providers)
+}
+
+/// Wraps `plan` in a projection of its own columns, taken as they are rather than
+/// parsed from their names, which would lower-case them and split them at a dot.
+fn project_all_columns(plan: LogicalPlan) -> Result<LogicalPlan> {
+    let columns = plan.schema().columns().into_iter().map(Expr::Column);
+    LogicalPlanBuilder::from(plan)
+        .project(columns.collect::<Vec<_>>())?
+        .build()
 }
 
 fn wrap_projection(plan: LogicalPlan) -> Result<LogicalPlan> {
@@ -1087,7 +1115,7 @@ mod tests {
     use datafusion::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
     use datafusion::common::TableReference;
     use datafusion::config::ConfigOptions;
-    use datafusion::logical_expr::{lit, DmlStatement, EmptyRelation, WriteOp};
+    use datafusion::logical_expr::{col, lit, DmlStatement, EmptyRelation, WriteOp};
     use datafusion::optimizer::analyzer::AnalyzerRule;
     use std::sync::Arc;
 
