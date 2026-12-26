@@ -11,15 +11,14 @@ publish = false
 # Off by default: `bundled` compiles DuckDB from source, which dominates a cold
 # build, so a plain `cargo test` covers only SQLite. Enable for the DuckDB tests.
 default = []
-duckdb = ["dep:duckdb", "dep:arrow-59"]
+duckdb = ["dep:duckdb"]
 
 # DuckDB stays a regular dependency because Cargo rejects optional
 # dev-dependencies, and the `duckdb` feature above needs something optional to
 # switch.
 [dependencies]
-duckdb = { version = "1.4.4", features = ["bundled"], optional = true }
-# The duckdb-rs fork returns Arrow 59 batches, which the tests hand over as Arrow IPC.
-arrow-59 = { package = "arrow", version = "59", default-features = false, features = ["ipc"], optional = true }
+# The published crate (DuckDB 2.0): its Arrow version is the one DataFusion uses.
+duckdb = { version = "=1.20001.0", features = ["bundled"], optional = true }
 
 # Everything else is only ever used by the `#![cfg(test)]` crate body, so it does
 # not need building for `cargo check`/`cargo build`.

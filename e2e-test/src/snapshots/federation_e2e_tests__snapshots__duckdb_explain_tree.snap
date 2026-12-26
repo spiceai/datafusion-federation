@@ -33,20 +33,20 @@ description: "EXPLAIN FORMAT TREE SELECT id, name FROM measurements WHERE id > 1
 │         PROJECTION        │
 │    --------------------   │
 │   estimated cardinality:  │
-│             0             │
+│             1             │
 │                           │
 │        projections:       │
-│__internal_decompress_integ│
-│     ral_bigint(#0, 1),    │
-│      __internal_decomp    │
-│      ress_string(#1)      │
+│    CAST(#0 AS BIGINT),    │
+│     __internal_decompr    │
+│       ess_string(#1)      │
 └─────────────┬─────────────┘
 ┌─────────────┴─────────────┐
 │          ORDER_BY         │
 │    --------------------   │
-│         order by:         │
-│  memory.main.measurements │
-│          .id ASC          │
+│   estimated cardinality:  │
+│             1             │
+│                           │
+│      order by: id ASC     │
 └─────────────┬─────────────┘
 ┌─────────────┴─────────────┐
 │         PROJECTION        │
@@ -55,19 +55,21 @@ description: "EXPLAIN FORMAT TREE SELECT id, name FROM measurements WHERE id > 1
 │             1             │
 │                           │
 │        projections:       │
-│__internal_compress_integra│
-│     l_utinyint(#0, 1),    │
-│      __internal_compre    │
-│   ss_string_ubigint(#1)   │
+│    CAST(#0 AS TINYINT),   │
+│     __internal_compress   │
+│    _string_ubigint(#1)    │
 └─────────────┬─────────────┘
 ┌─────────────┴─────────────┐
-│         SEQ_SCAN          │
+│          SEQ_SCAN         │
 │    --------------------   │
 │   estimated cardinality:  │
 │             1             │
 │                           │
-│       filters: id>1       │
+│     filters: (id > 1)     │
 │   projections: id, name   │
-│    table: measurements    │
+│                           │
+│           table:          │
+│  memory.main.measurements │
+│                           │
 │   type: Sequential Scan   │
 └───────────────────────────┘

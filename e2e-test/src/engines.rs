@@ -4,8 +4,6 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 #[cfg(feature = "duckdb")]
-use datafusion::arrow::ipc::reader::StreamReader;
-#[cfg(feature = "duckdb")]
 use datafusion::sql::unparser::dialect::DuckDBDialect;
 use datafusion::{
     arrow::{
@@ -75,29 +73,12 @@ impl DuckDbExecutor {
     fn query(&self, sql: &str) -> Result<(SchemaRef, Vec<RecordBatch>)> {
         let conn = self.conn.lock().expect("duckdb mutex poisoned");
         let mut stmt = conn.prepare(sql).map_err(|e| remote_err("duckdb", e))?;
-        let batches: Vec<_> = stmt
+        let batches: Vec<RecordBatch> = stmt
             .query_arrow([])
             .map_err(|e| remote_err("duckdb", e))?
             .collect();
-        from_arrow_59(&stmt.schema(), &batches)
+        Ok((stmt.schema(), batches))
     }
-}
-
-/// Re-reads duckdb-rs's Arrow 59 batches as the Arrow version `DataFusion` uses.
-#[cfg(feature = "duckdb")]
-fn from_arrow_59(
-    schema: &arrow_59::datatypes::Schema,
-    batches: &[arrow_59::array::RecordBatch],
-) -> Result<(SchemaRef, Vec<RecordBatch>)> {
-    let mut writer = arrow_59::ipc::writer::StreamWriter::try_new(vec![], schema)
-        .map_err(|e| remote_err("duckdb", e))?;
-    for batch in batches {
-        writer.write(batch).map_err(|e| remote_err("duckdb", e))?;
-    }
-    let bytes = writer.into_inner().map_err(|e| remote_err("duckdb", e))?;
-    let reader = StreamReader::try_new(bytes.as_slice(), None)?;
-    let schema = reader.schema();
-    Ok((schema, reader.collect::<std::result::Result<_, _>>()?))
 }
 
 #[cfg(feature = "duckdb")]
@@ -161,21 +142,24 @@ impl SQLExecutor for DuckDbExecutor {
                 .as_array()
                 .and_then(|nodes| nodes.first())
                 .map(duckdb_node),
-            // `ANALYZE` yields the query profile; its single child is the
-            // `EXPLAIN_ANALYZE` operator wrapping the plan we asked about, which is an
-            // artifact of the statement rather than part of the query.
-            FederatedQueryType::Analyze => value
-                .get("children")
-                .and_then(|c| c.as_array())
-                .and_then(|nodes| nodes.first())
-                .and_then(|explain_analyze| {
-                    explain_analyze
-                        .get("children")
-                        .and_then(|c| c.as_array())
-                        .and_then(|nodes| nodes.first())
-                })
-                .map(duckdb_node),
+            // `ANALYZE` yields the query profile.
+            FederatedQueryType::Analyze => analyzed_plan(&value).map(duckdb_node),
         })
+    }
+}
+
+/// The plan inside a DuckDB query profile: the child of its `EXPLAIN_ANALYZE`
+/// operator. That operator and the ones above it are artifacts of the statement
+/// rather than part of the query.
+fn analyzed_plan(profile: &serde_json::Value) -> Option<&serde_json::Value> {
+    let mut operators = profile.get("operator")?.as_array()?;
+    loop {
+        let operator = operators.first()?;
+        let children = operator.get("children")?.as_array()?;
+        if operator.get("name")?.as_str()? == "EXPLAIN_ANALYZE" {
+            return children.first();
+        }
+        operators = children;
     }
 }
 
@@ -195,17 +179,15 @@ fn last_column_text(batches: &[RecordBatch]) -> Option<String> {
 
 /// Converts one DuckDB plan node, and everything below it, to a [`RemotePlanNode`].
 fn duckdb_node(value: &serde_json::Value) -> RemotePlanNode {
-    // `EXPLAIN` names the operator `name`; the `ANALYZE` profile uses
-    // `operator_name` and adds measured columns beside it.
+    // The `ANALYZE` profile adds measured columns beside the name.
     let name = value
-        .get("operator_name")
-        .or_else(|| value.get("name"))
+        .get("name")
         .and_then(|n| n.as_str())
         .unwrap_or("UNKNOWN");
 
     let mut node = RemotePlanNode::new(name)
-        .with_detail("rows", json_scalar(value.get("operator_cardinality")))
-        .with_detail("timing", json_scalar(value.get("operator_timing")));
+        .with_detail("rows", json_scalar(value.get("intermediate_rows")))
+        .with_detail("timing", json_scalar(value.get("timing")));
 
     if let Some(extra) = value.get("extra_info").and_then(|e| e.as_object()) {
         // JSON object ordering depends on serde_json feature unification.

@@ -2,8 +2,7 @@
 resolver = "2"
 
 members = ["datafusion-federation", "e2e-test"]
-# Needs datafusion-table-providers with its `duckdb` feature, which does not build against
-# Arrow 60: the duckdb-rs fork is on Arrow 59.
+# Needs a datafusion-table-providers revision whose `duckdb` feature builds against Arrow 60.
 exclude = ["integration-test"]
 
 [workspace.package]
@@ -23,8 +22,6 @@ futures = "0.3"
 tokio = { version = "1.41", features = ["full"] }
 
 [patch.crates-io]
-duckdb = { git = "https://github.com/spiceai/duckdb-rs.git", rev = "40a0ad2a7de6a8ba06d242ce7e04ffcd7a664df9" } # branch: spiceai-1.4.4 (DuckDB 1.4.4, arrow 59)
-
 # arrow-rs 60 with spice patches (ObjectVersionType + new_with_meta for Azure compatibility) — branch: spiceai-60
 arrow = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
 arrow-arith = { git = "https://github.com/spiceai/arrow-rs.git", rev = "0a7c3d34825077a17213fcb3511c2979bb8bd9fd" }
